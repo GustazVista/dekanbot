@@ -17,6 +17,7 @@ ABOUT = ("Bu bot orqali dekanga shikoyat, taklif yoki murojaatingizni yuborishin
          "Anonim murojaatda ismingiz va telefoningiz so'ralmaydi, dekanat yuboruvchini ko'rmaydi. "
          "Holatni kuzatish uchun murojaat Telegram hisobingiz bilan yashirin bog'lanadi.")
 STEPS = ["name", "faculty", "group_no", "phone", "message"]
+PROFILE = STEPS[:4]
 ASK = {"name": "Ism familiyangizni yozing:", "faculty": "Fakultetingizni yozing:",
        "group_no": "Guruh raqamingizni yozing:", "phone": "Telefon raqamingizni yozing:",
        "message": "Murojaatingizni yozing:"}
@@ -28,6 +29,7 @@ MENU = M([[B("📝 Murojaat yuborish", callback_data="send")],
 SUB = M([[B("📋 Ma'lumot bilan", callback_data="full"), B("🕶 Anonim", callback_data="anon")],
          [B("⬅️ Orqaga", callback_data="menu")]])
 CANCEL = M([[B("⬅️ Bekor qilish", callback_data="menu")]])
+EDIT = M([[B("✏️ O'zgartirish", callback_data="edit")], [B("⬅️ Orqaga", callback_data="menu")]])
 
 
 async def db(method, table, **kw):
@@ -36,13 +38,17 @@ async def db(method, table, **kw):
     return r.json() if method == "GET" else None
 
 
+async def profile(uid):
+    rows = await db("GET", "tg_users", params={"tg_id": f"eq.{uid}", "select": "name,faculty,group_no,phone"})
+    return rows[0] if rows else None
+
+
 async def info(uid):
     try:
-        rows = await db("GET", "murojaatlar", params={
-            "tg_id": f"eq.{uid}", "order": "created_at.desc", "select": "type,status,name,faculty,group_no,phone"})
+        rows = await db("GET", "murojaatlar", params={"tg_id": f"eq.{uid}", "select": "type,status"})
+        p = await profile(uid) or {}
     except httpx.HTTPError:
         return "Xatolik. Keyinroq urinib ko'ring."
-    p = next((r for r in rows if r["type"] == "full"), {})
     n, s = Counter(r["type"] for r in rows), Counter(r["status"] for r in rows)
     return (f"👤 Ma'lumotlaringiz\nIsm: {p.get('name', '—')}\nFakultet: {p.get('faculty', '—')}\n"
             f"Guruh: {p.get('group_no', '—')}\nTelefon: {p.get('phone', '—')}\n\n"
@@ -61,13 +67,20 @@ async def button(u: Update, c: ContextTypes.DEFAULT_TYPE):
     d, kb = q.data, MENU
     if d == "send":
         text, kb = "Murojaat turini tanlang:", SUB
-    elif d in ("full", "anon"):
-        full = d == "full"
-        c.user_data["flow"] = {"type": "full" if full else "anonim",
-                               "steps": STEPS if full else ["message"], "data": {}}
-        text, kb = ASK[c.user_data["flow"]["steps"][0]], CANCEL
+    elif d in ("full", "anon", "edit"):
+        steps, data, note = {"full": STEPS, "anon": ["message"], "edit": PROFILE}[d], {}, ""
+        if d == "full":
+            try:
+                p = await profile(q.from_user.id)
+            except httpx.HTTPError:
+                p = None
+            if p:
+                steps, data, note = ["message"], p, "Saqlangan ma'lumotlaringiz ishlatiladi.\n"
+        c.user_data["flow"] = {"type": {"full": "full", "anon": "anonim", "edit": "edit"}[d],
+                               "steps": steps, "data": data, "i": 0}
+        text, kb = note + ASK[steps[0]], CANCEL
     elif d == "info":
-        text = await info(q.from_user.id)
+        text, kb = await info(q.from_user.id), EDIT
     elif d == "about":
         text = ABOUT
     else:
@@ -83,20 +96,29 @@ async def text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     f = c.user_data.get("flow")
     if not f:
         return await menu(u, c)
-    step = f["steps"][len(f["data"])]
+    step = f["steps"][f["i"]]
     t = u.message.text.strip()
     if not t or len(t) > LIMIT[step]:
         return await u.message.reply_text(f"Bo'sh yoki juda uzun (eng ko'pi {LIMIT[step]} belgi). Qayta yozing:")
     f["data"][step] = t
-    if len(f["data"]) < len(f["steps"]):
-        return await u.message.reply_text(ASK[f["steps"][len(f["data"])]], reply_markup=CANCEL)
+    f["i"] += 1
+    if f["i"] < len(f["steps"]):
+        return await u.message.reply_text(ASK[f["steps"][f["i"]]], reply_markup=CANCEL)
+    uid = u.effective_user.id
     try:
-        await db("POST", "murojaatlar", json={"type": f["type"], "tg_id": u.effective_user.id, **f["data"]})
+        if "name" in f["steps"]:
+            await db("POST", "tg_users", params={"on_conflict": "tg_id"},
+                     headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
+                     json={"tg_id": uid, **{k: f["data"][k] for k in PROFILE}})
+        if f["type"] != "edit":
+            await db("POST", "murojaatlar", json={"type": f["type"], "tg_id": uid, **f["data"]})
     except httpx.HTTPError:
-        del f["data"]["message"]
-        return await u.message.reply_text("Xatolik. Murojaatingizni qayta yuboring:")
+        f["i"] -= 1
+        f["data"].pop(f["steps"][f["i"]])
+        return await u.message.reply_text("Xatolik. Oxirgi javobingizni qayta yuboring:")
     c.user_data.pop("flow")
-    await u.message.reply_text("Murojaatingiz yuborildi.", reply_markup=MENU)
+    await u.message.reply_text(
+        "Ma'lumotlaringiz saqlandi." if f["type"] == "edit" else "Murojaatingiz yuborildi.", reply_markup=MENU)
 
 
 async def outbox(app):
